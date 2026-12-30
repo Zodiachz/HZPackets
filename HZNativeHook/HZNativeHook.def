@@ -1,0 +1,10 @@
+EXPORTS
+    HZNative_SetOptions
+    HZNative_SetEnetOptions
+    HZNative_ResetCounters
+    HZNative_StartHook
+    HZNative_StopHook
+    HZNative_GetStats
+    HZNative_PopPacket
+    HZNative_SendPacket
+    HZNative_GetDiagnostic

@@ -1,0 +1,25 @@
+﻿# Visual Studio / IDE
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Build outputs
+Build/
+**/bin/
+**/obj/
+HZNativeHook/obj32/
+HZNativeHook/obj64/
+*.pdb
+*.iobj
+*.ipdb
+*.tlog
+*.lastbuildstate
+
+# NuGet packages (restored via packages.config)
+packages/
+
+# Runtime logs & local scratch
+*.log
+hz_packets.log
