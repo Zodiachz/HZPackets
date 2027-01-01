@@ -133,11 +133,20 @@ typedef int (__cdecl* fn_enet_host_service)(void* host, ENetEventRaw* event, uin
 typedef int (__cdecl* fn_enet_host_check_events)(void* host, ENetEventRaw* event);
 typedef int (__cdecl* fn_enet_peer_send)(ENetPeerRaw* peer, uint8_t channelID, ENetPacketRaw* packet);
 typedef int (__cdecl* fn_enet_address_get_host_ip)(const ENetAddressRaw* address, char* hostName, size_t nameLength);
+typedef void* (__cdecl* fn_enet_packet_create)(const void* data, size_t dataLength, uint32_t flags);
+typedef void  (__cdecl* fn_enet_packet_destroy)(void* packet);
+typedef void  (__cdecl* fn_enet_host_flush)(void* host);
 
 static fn_enet_host_service        orig_enet_host_service      = nullptr;
 static fn_enet_host_check_events   orig_enet_host_check_events = nullptr;
 static fn_enet_peer_send           orig_enet_peer_send         = nullptr;
 static fn_enet_address_get_host_ip fn_enet_get_host_ip         = nullptr;
+static fn_enet_packet_create       fn_enet_pkt_create          = nullptr;
+static fn_enet_packet_destroy      fn_enet_pkt_destroy         = nullptr;
+static fn_enet_host_flush          pfn_enet_host_flush         = nullptr;
+static fn_enet_peer_send           pfn_enet_peer_send_export   = nullptr;
+static volatile LONG_PTR           g_enetLastPeer              = 0;
+static volatile LONG_PTR           g_enetLastHost              = 0;
 
 static MiniDetour::HookEntry g_enetHooks[3] = {};
 static uint8_t* g_enetTrampPage = nullptr;
@@ -1144,6 +1153,14 @@ static int __cdecl Hook_enet_peer_send(ENetPeerRaw* peer, uint8_t channelID, ENe
     }
     t_enetDepth++;
 
+    // Remember the live peer (and its host) used by the game so we can replay packets through ENet later
+    if (peer) {
+        InterlockedExchangePointer((PVOID volatile*)&g_enetLastPeer, (PVOID)peer);
+        void* hostPtr = nullptr;
+        __try { hostPtr = peer->host; } __except (EXCEPTION_EXECUTE_HANDLER) { hostPtr = nullptr; }
+        if (hostPtr) InterlockedExchangePointer((PVOID volatile*)&g_enetLastHost, hostPtr);
+    }
+
     uint8_t* preCopy = nullptr;
     int preCopyLen = 0;
     char toAddr[64] = {};
@@ -1208,9 +1225,15 @@ static int TryHookEnetLocked() {
     if (hEnet != g_enetModule) {
         memset(g_enetHooks, 0, sizeof(g_enetHooks));
         g_enetModule = hEnet;
+        InterlockedExchangePointer((PVOID volatile*)&g_enetLastPeer, nullptr);
+        InterlockedExchangePointer((PVOID volatile*)&g_enetLastHost, nullptr);
     }
 
     fn_enet_get_host_ip = (fn_enet_address_get_host_ip)GetProcAddress(hEnet, "enet_address_get_host_ip");
+    fn_enet_pkt_create  = (fn_enet_packet_create)GetProcAddress(hEnet, "enet_packet_create");
+    fn_enet_pkt_destroy = (fn_enet_packet_destroy)GetProcAddress(hEnet, "enet_packet_destroy");
+    pfn_enet_host_flush = (fn_enet_host_flush)GetProcAddress(hEnet, "enet_host_flush");
+    pfn_enet_peer_send_export = (fn_enet_peer_send)GetProcAddress(hEnet, "enet_peer_send");
 
     const char* names[3] = {
         "enet_host_service",
@@ -1527,6 +1550,52 @@ void __stdcall HZNative_GetDiagnostic(char* outBuf, int bufCap) {
         g_hitsSend, g_hitsRecv, g_hitsSendTo, g_hitsRecvFrom,
         g_hitsWSASend, g_hitsWSARecv, g_hitsWSASendTo, g_hitsWSARecvFrom, g_hitsWSAOverlapped,
         g_hitsEnetService, g_hitsEnetCheck, g_hitsEnetSend);
+}
+
+// Replay an ENet application payload (e.g. spawn_car) through the live game peer.
+// flags: 1 = ENET_PACKET_FLAG_RELIABLE (use 1 unless you know what you're doing).
+int __stdcall HZNative_SendEnetPacket(
+    int channelID,
+    const uint8_t* data,
+    int length,
+    int flags,
+    int* outEnetError)
+{
+    if (outEnetError) *outEnetError = 0;
+    if (!data || length <= 0) { if (outEnetError) *outEnetError = -100; return 0; }
+    if (!fn_enet_pkt_create || !pfn_enet_peer_send_export || !pfn_enet_host_flush) {
+        if (outEnetError) *outEnetError = -101; // enet.dll not hooked/resolved yet
+        return 0;
+    }
+    void* peer = (void*)g_enetLastPeer;
+    void* host = (void*)g_enetLastHost;
+    if (!peer) { if (outEnetError) *outEnetError = -102; return 0; } // no game peer captured yet
+    if (channelID < 0 || channelID > 255) channelID = 0;
+
+    void* pkt = fn_enet_pkt_create(data, (size_t)length, (uint32_t)flags);
+    if (!pkt) { if (outEnetError) *outEnetError = -103; return 0; }
+
+    int r = pfn_enet_peer_send_export((ENetPeerRaw*)peer, (uint8_t)channelID, (ENetPacketRaw*)pkt);
+    if (r < 0) {
+        if (fn_enet_pkt_destroy) fn_enet_pkt_destroy(pkt);
+        if (outEnetError) *outEnetError = r;
+        return 0;
+    }
+    if (!host) {
+        __try { host = ((ENetPeerRaw*)peer)->host; } __except (EXCEPTION_EXECUTE_HANDLER) { host = nullptr; }
+    }
+    if (host) pfn_enet_host_flush(host);
+    return 1;
+}
+
+// Returns the peer address (ip:port) of the live ENet peer captured from enet_peer_send, or "" if none.
+void __stdcall HZNative_GetEnetPeerInfo(char* outBuf, int bufCap) {
+    if (!outBuf || bufCap <= 0) return;
+    outBuf[0] = '\0';
+    ENetPeerRaw* peer = (ENetPeerRaw*)g_enetLastPeer;
+    if (!peer) { strncpy_s(outBuf, (size_t)bufCap, "no-enet-peer", _TRUNCATE); return; }
+    FormatENetPeer(peer, outBuf, (size_t)bufCap);
+    if (!outBuf[0]) strncpy_s(outBuf, (size_t)bufCap, "unknown-peer", _TRUNCATE);
 }
 
 } // extern "C"

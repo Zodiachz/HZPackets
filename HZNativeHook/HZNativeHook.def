@@ -7,4 +7,6 @@ EXPORTS
     HZNative_GetStats
     HZNative_PopPacket
     HZNative_SendPacket
+    HZNative_SendEnetPacket
+    HZNative_GetEnetPeerInfo
     HZNative_GetDiagnostic

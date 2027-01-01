@@ -24,6 +24,8 @@ namespace HZPackets
         public string Send_Len;
         public string Send_IPTo;
         public byte[] Send_Byte;
+        public bool Send_IsEnet = false;      // true when replaying an ENet row (Socket = ENet channelID)
+        public int Send_EnetFlags = 1;        // 1 = ENET_PACKET_FLAG_RELIABLE
 
         private RichTextBox rtbSocketSend_Data;
         private Label _lblHexStatus;
@@ -343,7 +345,9 @@ namespace HZPackets
         {
             string processName = Process.GetCurrentProcess().ProcessName;
             int currentProcessId = RemoteHooking.GetCurrentProcessId();
-            this.ChromeTitle = $"Send Packet #{this.Send_Index}";
+            this.ChromeTitle = this.Send_IsEnet
+                ? $"Send Packet #{this.Send_Index}  ·  ENet ch{this.Send_Socket}"
+                : $"Send Packet #{this.Send_Index}";
             this.ChromeSubtitle = $"{processName}.exe   PID {currentProcessId}";
             this.Text = $"HYPERS — Send Packet #{this.Send_Index}";
             this.bSend.Enabled = true;
@@ -411,6 +415,8 @@ namespace HZPackets
                 row[3] = buffer.Length;
                 row[4] = data;
                 row[5] = buffer;
+                if (SocketSend.dtSocketBatchSend.Columns.Contains("Type"))
+                    row[6] = this.Send_IsEnet ? "ENet" : "";
                 SocketSend.dtSocketBatchSend.Rows.Add(row);
                 if (!SocketSend.bHasBatchSendForm) new SocketBatchSend_Form().Show();
             }
@@ -458,6 +464,7 @@ namespace HZPackets
             int number = 1, times = 1000, socket = 0, stepIndex = 0, stepLen = 1;
             string data = string.Empty, destIpPort = string.Empty;
             bool useStep = false;
+            bool isEnet = this.Send_IsEnet;
 
             this.Invoke((MethodInvoker)delegate
             {
@@ -485,11 +492,14 @@ namespace HZPackets
                         if (string.IsNullOrEmpty(data)) { this.Send_Fail_CNT++; break; }
                     }
                     byte[] source = this.so.Hex_To_Byte(data);
-                    if (socket > 0 && source.Length != 0)
+                    if ((isEnet || socket > 0) && source.Length != 0)
                     {
                         buffer = Marshal.AllocHGlobal(source.Length);
                         Marshal.Copy(source, 0, buffer, source.Length);
-                        if (this.ws.SendPacket(socket, buffer, source.Length, destIpPort)) this.Send_Success_CNT++;
+                        bool ok = isEnet
+                            ? this.ws.SendEnetPacket(socket, buffer, source.Length, this.Send_EnetFlags)
+                            : this.ws.SendPacket(socket, buffer, source.Length, destIpPort);
+                        if (ok) this.Send_Success_CNT++;
                         else this.Send_Fail_CNT++;
 
                         int cnt = number - (i + 1);

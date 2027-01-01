@@ -165,6 +165,7 @@ namespace HZPackets
             };
             HypersTheme.StyleGrid(this.dgBatchSend);
             this.dgBatchSend.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Index",       HeaderText = "#",           Width = 54,  ReadOnly = true });
+            this.dgBatchSend.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Type",        HeaderText = "TYPE",        Width = 56,  ReadOnly = true });
             this.dgBatchSend.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Socket",      HeaderText = "SOCK",        Width = 70,  ReadOnly = true });
             this.dgBatchSend.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Destination", HeaderText = "DESTINATION", Width = 170, ReadOnly = true });
             this.dgBatchSend.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Length",      HeaderText = "SIZE",        Width = 62,  ReadOnly = true });
@@ -410,13 +411,19 @@ namespace HZPackets
                         int socket = useCustomSocket ? customSocket : int.Parse(SocketSend.dtSocketBatchSend.Rows[j]["Socket"].ToString());
                         string destIpPort = SocketSend.dtSocketBatchSend.Rows[j]["Destination"].ToString();
                         byte[] buffer = (byte[])SocketSend.dtSocketBatchSend.Rows[j]["Bytes"];
-                        if (socket > 0 && buffer != null && buffer.Length != 0)
+                        string rowType = "";
+                        try { rowType = Convert.ToString(SocketSend.dtSocketBatchSend.Rows[j]["Type"]) ?? ""; } catch { }
+                        bool isEnet = rowType.StartsWith("ENet", StringComparison.OrdinalIgnoreCase);
+                        if ((isEnet || socket > 0) && buffer != null && buffer.Length != 0)
                         {
                             IntPtr destination = Marshal.AllocHGlobal(buffer.Length);
                             try
                             {
                                 Marshal.Copy(buffer, 0, destination, buffer.Length);
-                                if (this.ws.SendPacket(socket, destination, buffer.Length, destIpPort)) this.Send_Success_CNT++;
+                                bool ok = isEnet
+                                    ? this.ws.SendEnetPacket(socket, destination, buffer.Length, 1)
+                                    : this.ws.SendPacket(socket, destination, buffer.Length, destIpPort);
+                                if (ok) this.Send_Success_CNT++;
                                 else this.Send_Fail_CNT++;
                             }
                             finally { Marshal.FreeHGlobal(destination); }

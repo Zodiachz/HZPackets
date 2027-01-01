@@ -52,6 +52,8 @@ namespace HZPackets.Lib
         private static FnGetStats _fnGetStats;
         private static FnPopPacket _fnPopPacket;
         private static FnSendPacket _fnSendPacket;
+        private static FnSendEnetPacket _fnSendEnetPacket;
+        private static FnGetEnetPeerInfo _fnGetEnetPeerInfo;
         private static FnGetDiagnostic _fnGetDiagnostic;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -112,6 +114,17 @@ namespace HZPackets.Lib
             out int outWsaError);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnSendEnetPacket(
+            int channelID,
+            IntPtr data,
+            int length,
+            int flags,
+            out int outEnetError);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnGetEnetPeerInfo([Out] byte[] outBuf, int bufCap);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnGetDiagnostic([Out] byte[] outBuf, int bufCap);
 
         private static T ResolveExport<T>(IntPtr hMod, string name) where T : class
@@ -162,6 +175,14 @@ namespace HZPackets.Lib
                     _fnGetStats      = ResolveExport<FnGetStats>(hMod, "HZNative_GetStats");
                     _fnPopPacket     = ResolveExport<FnPopPacket>(hMod, "HZNative_PopPacket");
                     _fnSendPacket    = ResolveExport<FnSendPacket>(hMod, "HZNative_SendPacket");
+                    IntPtr sendEnetProc = GetProcAddress(hMod, "HZNative_SendEnetPacket");
+                    _fnSendEnetPacket = (sendEnetProc != IntPtr.Zero)
+                        ? Marshal.GetDelegateForFunctionPointer(sendEnetProc, typeof(FnSendEnetPacket)) as FnSendEnetPacket
+                        : null;
+                    IntPtr peerInfoProc = GetProcAddress(hMod, "HZNative_GetEnetPeerInfo");
+                    _fnGetEnetPeerInfo = (peerInfoProc != IntPtr.Zero)
+                        ? Marshal.GetDelegateForFunctionPointer(peerInfoProc, typeof(FnGetEnetPeerInfo)) as FnGetEnetPeerInfo
+                        : null;
                     _fnGetDiagnostic = ResolveExport<FnGetDiagnostic>(hMod, "HZNative_GetDiagnostic");
                     _nativeModule    = hMod;
                     HZLogger.Info($"Loaded native hook shim: {fullPath} @ 0x{hMod.ToInt64():X}");
@@ -362,6 +383,53 @@ namespace HZPackets.Lib
                 HZLogger.Error($"SendPacket failed sock={socket} dest={destIpPort ?? "-"} len={length} wsaErr={wsaErr}");
                 return false;
             }
+            return true;
+        }
+
+        private static string DescribeEnetError(int code)
+        {
+            switch (code)
+            {
+                case -1: return "enet_peer_send failed";
+                case -100: return "empty payload";
+                case -101: return "enet.dll not resolved (start capture first)";
+                case -102: return "no game ENet peer captured yet (turn Capture on and wait for traffic)";
+                case -103: return "enet_packet_create failed";
+                default: return code < 0 ? "enet error" : "ok";
+            }
+        }
+
+        public string GetEnetPeerInfo()
+        {
+            if (_fnGetEnetPeerInfo == null) return "n/a";
+            try
+            {
+                byte[] buf = new byte[128];
+                _fnGetEnetPeerInfo(buf, buf.Length);
+                return DecodeCString(buf);
+            }
+            catch { return "err"; }
+        }
+
+        // Replay a raw application payload through the live ENet peer (e.g. spawn_car on channel 0).
+        // flags: 1 = ENET_PACKET_FLAG_RELIABLE.
+        public bool SendEnetPacket(int channel, IntPtr buffer, int length, int flags = 1)
+        {
+            if (buffer == IntPtr.Zero || length <= 0) return false;
+            if (!EnsureNativeLoaded() || _fnSendEnetPacket == null)
+            {
+                HZLogger.Error("SendEnetPacket failed: native export HZNative_SendEnetPacket missing (old HZNativeHook DLL?)");
+                return false;
+            }
+
+            int enetErr;
+            int ok = _fnSendEnetPacket(channel, buffer, length, flags, out enetErr);
+            if (ok == 0)
+            {
+                HZLogger.Error($"SendEnetPacket failed ch={channel} len={length} flags={flags} enetErr={enetErr} ({DescribeEnetError(enetErr)})");
+                return false;
+            }
+            HZLogger.Info($"SendEnetPacket OK ch={channel} len={length} flags={flags} peer={GetEnetPeerInfo()}");
             return true;
         }
 

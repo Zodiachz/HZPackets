@@ -1357,6 +1357,7 @@ namespace HZPackets
             };
             HypersTheme.StyleGrid(this._dgBatchPreview);
             this._dgBatchPreview.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Index",       HeaderText = "#",           Width = 54,  ReadOnly = true });
+            this._dgBatchPreview.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Type",        HeaderText = "TYPE",        Width = 56,  ReadOnly = true });
             this._dgBatchPreview.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Socket",      HeaderText = "SOCK",        Width = 70,  ReadOnly = true });
             this._dgBatchPreview.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Destination", HeaderText = "DESTINATION", Width = 180, ReadOnly = true });
             this._dgBatchPreview.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Length",      HeaderText = "SIZE",        Width = 64,  ReadOnly = true });
@@ -1540,6 +1541,7 @@ namespace HZPackets
                 SocketSend.dtSocketBatchSend.Columns.Add("Length", typeof(int));
                 SocketSend.dtSocketBatchSend.Columns.Add("Data", typeof(string));
                 SocketSend.dtSocketBatchSend.Columns.Add("Bytes", typeof(byte[]));
+                SocketSend.dtSocketBatchSend.Columns.Add("Type", typeof(string));
             }
 
             this.dgSocketInfo.DataSource = this.lstRecPacket;
@@ -2036,7 +2038,8 @@ namespace HZPackets
                 Send_Socket = pkt.Socket.ToString(),
                 Send_Len = pkt.Length.ToString(),
                 Send_IPTo = pkt.To,
-                Send_Byte = pkt.Buffer
+                Send_Byte = pkt.Buffer,
+                Send_IsEnet = !string.IsNullOrEmpty(pkt.Type) && pkt.Type.StartsWith("ENet", StringComparison.OrdinalIgnoreCase)
             }.Show();
         }
 
@@ -2051,6 +2054,8 @@ namespace HZPackets
             row[3] = pkt.Length;
             row[4] = pkt.Data;
             row[5] = pkt.Buffer;
+            if (SocketSend.dtSocketBatchSend.Columns.Contains("Type"))
+                row[6] = (!string.IsNullOrEmpty(pkt.Type) && pkt.Type.StartsWith("ENet", StringComparison.OrdinalIgnoreCase)) ? "ENet" : "";
             SocketSend.dtSocketBatchSend.Rows.Add(row);
             this._navRail.QueueBadge = SocketSend.dtSocketBatchSend.Rows.Count;
             if (!SocketSend.bHasBatchSendForm) new SocketBatchSend_Form().Show();
