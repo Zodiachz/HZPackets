@@ -8,6 +8,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -43,6 +44,48 @@ namespace HZPackets
         private Panel _pageFilters;
         private Panel _pageBatch;
         private Panel _pageLog;
+        private Panel _pageAuto;
+
+        // Auto Replay page
+        public class AutoRpcRow
+        {
+            public string Name { get; set; }
+            public int Length { get; set; }
+            public int Count { get; set; }
+            public string Last { get; set; }
+            public string Payload { get; set; }
+        }
+        private class AutoRpcEntry
+        {
+            public string Name;
+            public byte[] Payload;
+            public int Channel;
+            public DateTime LastSeen;
+            public int Count;
+        }
+        private readonly Dictionary<string, AutoRpcEntry> _autoRpc = new Dictionary<string, AutoRpcEntry>(StringComparer.Ordinal);
+        private readonly BindingList<AutoRpcRow> _autoRows = new BindingList<AutoRpcRow>();
+        private DataGridView _dgAutoRpc;
+        private RichTextBox _rtbAutoHex;
+        private Label _lblAutoStatus;
+        private Label _lblAutoInfo;
+        private Label _lblAutoSel;
+        private HypersToggle _cbAutoReqId;
+        private HypersToggle _cbAutoQuiet;
+        private HypersInput _txtAutoQuiet;
+        private HypersInput _txtAutoChan;
+        private HypersButton _btnAutoSend;
+        private System.Windows.Forms.Timer _autoTickTimer;
+        private System.Windows.Forms.Timer _autoQuietTimer;
+        private uint _lastClientRpcId = 0;
+        private DateTime _lastClientRpcAt = DateTime.MinValue;
+        private int _autoReqOffset = 0;
+        private string _autoSelectedName = string.Empty;
+        private bool _autoSuppressSel = false;
+        private bool _autoPendingSend = false;
+        private byte[] _autoPendingPayload;
+        private int _autoPendingChan = 0;
+        private DateTime _autoLastGridRefresh = DateTime.MinValue;
 
         // Status bar labels
         private Label _lblStatusState;
@@ -184,6 +227,7 @@ namespace HZPackets
             if (keyData == (Keys.Control | Keys.D2)) { this._navRail.SelectTab(1); return true; }
             if (keyData == (Keys.Control | Keys.D3)) { this._navRail.SelectTab(2); return true; }
             if (keyData == (Keys.Control | Keys.D4)) { this._navRail.SelectTab(3); return true; }
+            if (keyData == (Keys.Control | Keys.D5)) { this._navRail.SelectTab(4); return true; }
 
             return base.ProcessCmdKey(ref msg, keyData);
         }
@@ -269,11 +313,13 @@ namespace HZPackets
             BuildFiltersPage();
             BuildBatchPage();
             BuildLogPage();
+            BuildAutoPage();
 
             this._contentHost.Controls.Add(this._pageStream);
             this._contentHost.Controls.Add(this._pageFilters);
             this._contentHost.Controls.Add(this._pageBatch);
             this._contentHost.Controls.Add(this._pageLog);
+            this._contentHost.Controls.Add(this._pageAuto);
 
             SwitchPage(0);
             this.ResumeLayout(true);
@@ -304,9 +350,11 @@ namespace HZPackets
             this._pageFilters.Visible = (index == 1);
             this._pageBatch.Visible = (index == 2);
             this._pageLog.Visible = (index == 3);
+            this._pageAuto.Visible = (index == 4);
 
             if (index == 1) LayoutFiltersCards();
             if (index == 2) RefreshBatchPage();
+            if (index == 4) RefreshAutoGrid(true);
         }
 
         // ==================== PAGE 0: LIVE CAPTURE ====================
@@ -1399,6 +1447,423 @@ namespace HZPackets
                 this._batchEmpty.Visible = (count == 0);
         }
 
+        // ==================== PAGE 4: AUTO REPLAY ====================
+
+        private void BuildAutoPage()
+        {
+            this._pageAuto = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = HypersTheme.BgWindow,
+                Padding = new Padding(26, 20, 26, 20)
+            };
+
+            Panel top = new Panel { Dock = DockStyle.Top, Height = 54, BackColor = HypersTheme.BgWindow };
+            Label title = new Label
+            {
+                Text = "Auto Replay",
+                Font = HypersTheme.FontTitle,
+                ForeColor = HypersTheme.TextPrimary,
+                Location = new Point(0, 2),
+                AutoSize = true
+            };
+            this._lblAutoInfo = new Label
+            {
+                Text = "waiting for ENet RPCs on ch0…",
+                Font = HypersTheme.FontSmall,
+                ForeColor = HypersTheme.TextMuted,
+                Location = new Point(148, 10),
+                AutoSize = true
+            };
+            top.Controls.AddRange(new Control[] { title, this._lblAutoInfo });
+
+            // Right editor panel
+            Panel editorWrap = new Panel
+            {
+                Dock = DockStyle.Right,
+                Width = 410,
+                BackColor = HypersTheme.BgWindow,
+                Padding = new Padding(14, 0, 0, 0)
+            };
+            HypersCard editorCard = new HypersCard
+            {
+                Dock = DockStyle.Fill,
+                FillColor = HypersTheme.BgInput,
+                BorderColor = HypersTheme.Border,
+                CornerRadius = 8
+            };
+
+            this._lblAutoSel = new Label
+            {
+                Text = "No RPC selected",
+                Font = HypersTheme.FontSection,
+                ForeColor = HypersTheme.TextPrimary,
+                Location = new Point(14, 12),
+                Size = new Size(360, 20),
+                AutoEllipsis = true
+            };
+            this._cbAutoReqId = new HypersToggle
+            {
+                Text = "Auto request_id  (next = last + 1)",
+                Location = new Point(14, 42),
+                Size = new Size(362, 26),
+                Checked = true
+            };
+            this._cbAutoQuiet = new HypersToggle
+            {
+                Text = "Wait quiet before send",
+                Location = new Point(14, 74),
+                Size = new Size(230, 26),
+                Checked = true
+            };
+            this._txtAutoQuiet = new HypersInput
+            {
+                Location = new Point(250, 70),
+                Size = new Size(74, 30),
+                Text = "1700"
+            };
+            Label lblMs = new Label
+            {
+                Text = "ms",
+                Font = HypersTheme.FontSmall,
+                ForeColor = HypersTheme.TextMuted,
+                Location = new Point(330, 77),
+                AutoSize = true
+            };
+            Label lblCh = new Label
+            {
+                Text = "Channel",
+                Font = HypersTheme.FontSmall,
+                ForeColor = HypersTheme.TextMuted,
+                Location = new Point(14, 114),
+                AutoSize = true
+            };
+            this._txtAutoChan = new HypersInput
+            {
+                Location = new Point(78, 106),
+                Size = new Size(58, 30),
+                Text = "0"
+            };
+            Label lblHex = new Label
+            {
+                Text = "Payload (Hex) — editable",
+                Font = HypersTheme.FontSmall,
+                ForeColor = HypersTheme.TextMuted,
+                Location = new Point(14, 146),
+                AutoSize = true
+            };
+            HypersCard hexCard = new HypersCard
+            {
+                FillColor = HypersTheme.BgInput,
+                BorderColor = HypersTheme.Border,
+                CornerRadius = 8,
+                Location = new Point(14, 168),
+                Size = new Size(368, 196),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Padding = new Padding(10)
+            };
+            this._rtbAutoHex = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                BackColor = HypersTheme.BgInput,
+                ForeColor = HypersTheme.TextPrimary,
+                Font = HypersTheme.FontMono,
+                BorderStyle = BorderStyle.None
+            };
+            HypersTheme.ApplyDarkScrollbar(this._rtbAutoHex);
+            hexCard.Controls.Add(this._rtbAutoHex);
+
+            this._btnAutoSend = new HypersButton
+            {
+                Text = "Send",
+                Kind = HypersButtonKind.Primary,
+                Glyph = HypersGlyph.Play,
+                Location = new Point(14, 372),
+                Size = new Size(120, 34),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left
+            };
+            this._btnAutoSend.Click += this.AutoSend_Click;
+
+            HypersButton btnAutoReload = new HypersButton
+            {
+                Text = "Load Latest",
+                Kind = HypersButtonKind.Secondary,
+                Location = new Point(144, 372),
+                Size = new Size(112, 34),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left
+            };
+            btnAutoReload.Click += (s, e) => AutoReloadSelected();
+
+            this._lblAutoStatus = new Label
+            {
+                Text = "",
+                Font = HypersTheme.FontSmall,
+                ForeColor = HypersTheme.TextMuted,
+                Location = new Point(14, 414),
+                Size = new Size(368, 44),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+
+            editorCard.Controls.AddRange(new Control[] {
+                this._lblAutoSel, this._cbAutoReqId, this._cbAutoQuiet, this._txtAutoQuiet, lblMs,
+                lblCh, this._txtAutoChan, lblHex, hexCard, this._btnAutoSend, btnAutoReload, this._lblAutoStatus
+            });
+            editorWrap.Controls.Add(editorCard);
+
+            // Left detected RPC list
+            HypersCard gridCard = new HypersCard
+            {
+                Dock = DockStyle.Fill,
+                FillColor = HypersTheme.BgInput,
+                BorderColor = HypersTheme.Border,
+                CornerRadius = 8,
+                Padding = new Padding(1)
+            };
+            this._dgAutoRpc = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                ReadOnly = true,
+                MultiSelect = false,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                AutoGenerateColumns = false
+            };
+            HypersTheme.StyleGrid(this._dgAutoRpc);
+            this._dgAutoRpc.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Name",    HeaderText = "RPC",     Width = 205, ReadOnly = true });
+            this._dgAutoRpc.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Length",  HeaderText = "LEN",     Width = 54,  ReadOnly = true });
+            this._dgAutoRpc.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Count",   HeaderText = "SEEN",    Width = 54,  ReadOnly = true });
+            this._dgAutoRpc.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Last",    HeaderText = "LAST",    Width = 76,  ReadOnly = true });
+            this._dgAutoRpc.Columns.Add(new DataGridViewTextBoxColumn { DataPropertyName = "Payload", HeaderText = "PAYLOAD (LAST CAPTURED)", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, ReadOnly = true });
+            this._dgAutoRpc.DataSource = this._autoRows;
+            this._dgAutoRpc.SelectionChanged += (s, e) => AutoGrid_SelectionChanged();
+            gridCard.Controls.Add(this._dgAutoRpc);
+
+            this._pageAuto.Controls.Add(gridCard);
+            this._pageAuto.Controls.Add(editorWrap);
+            this._pageAuto.Controls.Add(top);
+
+            this._autoTickTimer = new System.Windows.Forms.Timer(this.components) { Interval = 250 };
+            this._autoTickTimer.Tick += (s, e) => RefreshAutoGrid(false);
+            this._autoTickTimer.Start();
+
+            this._autoQuietTimer = new System.Windows.Forms.Timer(this.components) { Interval = 25 };
+            this._autoQuietTimer.Tick += AutoQuiet_Tick;
+        }
+
+        private void TrackAutoPacket(SocketInfo si)
+        {
+            if (si == null || si.Buffer == null || si.Buffer.Length < 13) return;
+            if (si.Type != "ENet Send" || si.Socket != 0) return;
+            byte[] b = si.Buffer;
+            if (b[0] != 0x01) return;
+
+            uint rid = (uint)b[1] | ((uint)b[2] << 8) | ((uint)b[3] << 16) | ((uint)b[4] << 24);
+            this._lastClientRpcId = rid;
+            this._lastClientRpcAt = DateTime.Now;
+            this._autoReqOffset = 0;
+
+            int nlen = b[5];
+            if (nlen <= 0 || 13 + nlen > b.Length) return;
+            for (int i = 13; i < 13 + nlen; i++)
+            {
+                if (b[i] < 0x20 || b[i] > 0x7E) return;
+            }
+            string name = Encoding.ASCII.GetString(b, 13, nlen);
+            AutoRpcEntry e;
+            if (!this._autoRpc.TryGetValue(name, out e))
+            {
+                e = new AutoRpcEntry { Name = name };
+                this._autoRpc[name] = e;
+            }
+            e.Payload = b;
+            e.Channel = si.Socket;
+            e.LastSeen = DateTime.Now;
+            e.Count++;
+        }
+
+        private void RefreshAutoGrid(bool force)
+        {
+            if (this._dgAutoRpc == null || this._dgAutoRpc.IsDisposed) return;
+            if (!force && this._navRail.SelectedIndex != 4) return;
+            if (!force && (DateTime.Now - this._autoLastGridRefresh).TotalMilliseconds < 200) return;
+            this._autoLastGridRefresh = DateTime.Now;
+
+            List<AutoRpcRow> rows = new List<AutoRpcRow>();
+            foreach (var kv in this._autoRpc)
+            {
+                AutoRpcEntry e = kv.Value;
+                if (e.Payload == null) continue;
+                int showN = Math.Min(e.Payload.Length, 24);
+                StringBuilder sb = new StringBuilder(showN * 3);
+                for (int i = 0; i < showN; i++) sb.Append(e.Payload[i].ToString("X2")).Append(' ');
+                if (e.Payload.Length > showN) sb.Append("…");
+                rows.Add(new AutoRpcRow
+                {
+                    Name = e.Name,
+                    Length = e.Payload.Length,
+                    Count = e.Count,
+                    Last = e.LastSeen.ToString("HH:mm:ss"),
+                    Payload = sb.ToString().Trim()
+                });
+            }
+            rows.Sort((a, b2) => string.CompareOrdinal(a.Name, b2.Name));
+
+            bool same = (rows.Count == this._autoRows.Count);
+            if (same)
+            {
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (this._autoRows[i].Name != rows[i].Name || this._autoRows[i].Length != rows[i].Length ||
+                        this._autoRows[i].Count != rows[i].Count || this._autoRows[i].Last != rows[i].Last ||
+                        this._autoRows[i].Payload != rows[i].Payload)
+                    {
+                        same = false; break;
+                    }
+                }
+            }
+            if (!same)
+            {
+                this._autoSuppressSel = true;
+                this._autoRows.Clear();
+                foreach (AutoRpcRow r in rows) this._autoRows.Add(r);
+                int sel = -1;
+                for (int i = 0; i < this._autoRows.Count; i++) if (this._autoRows[i].Name == this._autoSelectedName) { sel = i; break; }
+                if (sel >= 0 && this._dgAutoRpc.Rows.Count > sel)
+                {
+                    this._dgAutoRpc.ClearSelection();
+                    this._dgAutoRpc.Rows[sel].Selected = true;
+                }
+                this._autoSuppressSel = false;
+            }
+
+            if (this._lblAutoInfo != null)
+            {
+                string age = this._lastClientRpcAt == DateTime.MinValue
+                    ? "no client RPC yet"
+                    : $"last req 0x{this._lastClientRpcId:X} · {Math.Max(0, (int)(DateTime.Now - this._lastClientRpcAt).TotalMilliseconds)} ms ago";
+                this._lblAutoInfo.Text = $"{this._autoRpc.Count} RPCs detected on ch0 · {age} · {(_isCapturing ? "capture ON" : "capture OFF — req id stale")}";
+            }
+        }
+
+        private void AutoGrid_SelectionChanged()
+        {
+            if (this._autoSuppressSel) return;
+            if (this._dgAutoRpc.SelectedRows.Count == 0) return;
+            AutoRpcRow row = this._dgAutoRpc.SelectedRows[0].DataBoundItem as AutoRpcRow;
+            if (row == null) return;
+            this._autoSelectedName = row.Name;
+            AutoReloadSelected();
+        }
+
+        private void AutoReloadSelected()
+        {
+            if (string.IsNullOrEmpty(this._autoSelectedName)) return;
+            AutoRpcEntry e;
+            if (!this._autoRpc.TryGetValue(this._autoSelectedName, out e) || e.Payload == null) return;
+            this._rtbAutoHex.Text = this.so.Byte_To_Hex(e.Payload);
+            this._txtAutoChan.Text = e.Channel.ToString();
+            if (this._lblAutoSel != null) this._lblAutoSel.Text = $"{e.Name}   ·   {e.Payload.Length} B";
+            if (this._lblAutoStatus != null) { this._lblAutoStatus.Text = ""; this._lblAutoStatus.ForeColor = HypersTheme.TextMuted; }
+        }
+
+        private void AutoSend_Click(object sender, EventArgs e)
+        {
+            byte[] payload;
+            try { payload = this.so.Hex_To_Byte(this._rtbAutoHex.Text ?? string.Empty); }
+            catch { payload = null; }
+            if (payload == null || payload.Length < 5)
+            {
+                if (this._lblAutoStatus != null) { this._lblAutoStatus.Text = "Invalid hex payload"; this._lblAutoStatus.ForeColor = HypersTheme.AccentAmber; }
+                return;
+            }
+            if (payload[0] != 0x01)
+            {
+                if (this._lblAutoStatus != null) { this._lblAutoStatus.Text = "Payload must start with 01 (RPC request)"; this._lblAutoStatus.ForeColor = HypersTheme.AccentAmber; }
+                return;
+            }
+            int chan = 0;
+            int.TryParse((this._txtAutoChan.Text ?? "0").Trim(), out chan);
+            if (chan < 0 || chan > 255) chan = 0;
+
+            this._autoPendingPayload = payload;
+            this._autoPendingChan = chan;
+            this._autoPendingSend = true;
+
+            if (this._cbAutoQuiet.Checked)
+            {
+                if (this._lblAutoStatus != null) { this._lblAutoStatus.Text = "Waiting quiet…"; this._lblAutoStatus.ForeColor = HypersTheme.TextMuted; }
+                this._autoQuietTimer.Start();
+            }
+            else
+            {
+                DoAutoSendNow();
+            }
+        }
+
+        private void AutoQuiet_Tick(object sender, EventArgs e)
+        {
+            double quietMs = 1700;
+            double.TryParse((this._txtAutoQuiet != null ? this._txtAutoQuiet.Text : "1700").Trim(), out quietMs);
+            if (quietMs < 0) quietMs = 0;
+            double age = this._lastClientRpcAt == DateTime.MinValue ? 999999 : (DateTime.Now - this._lastClientRpcAt).TotalMilliseconds;
+            if (age >= quietMs)
+            {
+                this._autoQuietTimer.Stop();
+                DoAutoSendNow();
+            }
+            else if (this._lblAutoStatus != null)
+            {
+                this._lblAutoStatus.Text = $"Waiting quiet… {(int)Math.Ceiling(quietMs - age)} ms";
+            }
+        }
+
+        private void DoAutoSendNow()
+        {
+            if (!this._autoPendingSend) return;
+            this._autoPendingSend = false;
+            byte[] payload = this._autoPendingPayload;
+            if (payload == null || payload.Length < 5) return;
+            uint req = 0;
+            if (this._cbAutoReqId.Checked && payload[0] == 0x01)
+            {
+                req = this._lastClientRpcId + 1 + (uint)this._autoReqOffset;
+                payload[1] = (byte)(req & 0xFF);
+                payload[2] = (byte)((req >> 8) & 0xFF);
+                payload[3] = (byte)((req >> 16) & 0xFF);
+                payload[4] = (byte)((req >> 24) & 0xFF);
+            }
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                ptr = Marshal.AllocHGlobal(payload.Length);
+                Marshal.Copy(payload, 0, ptr, payload.Length);
+                bool ok = this.ws.SendEnetPacket(this._autoPendingChan, ptr, payload.Length, 1);
+                if (this._lblAutoStatus != null)
+                {
+                    this._lblAutoStatus.Text = ok
+                        ? $"Sent OK  ·  ch{this._autoPendingChan}  ·  {payload.Length} B  ·  req 0x{req:X}"
+                        : "Send failed — see Activity Log / hz_packets.log";
+                    this._lblAutoStatus.ForeColor = ok ? HypersTheme.AccentLime : HypersTheme.AccentRed;
+                }
+                if (ok)
+                {
+                    this._autoReqOffset++;
+                    ShowDebug($"+ [done] Auto Replay sent ch={this._autoPendingChan} len={payload.Length} req=0x{req:X}");
+                    if (this._cbAutoReqId.Checked) this._rtbAutoHex.Text = this.so.Byte_To_Hex(payload);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (this._lblAutoStatus != null) this._lblAutoStatus.Text = "Error: " + ex.Message;
+            }
+            finally
+            {
+                if (ptr != IntPtr.Zero) Marshal.FreeHGlobal(ptr);
+            }
+        }
+
         // ==================== PAGE 3: ACTIVITY LOG ====================
 
         private void BuildLogPage()
@@ -2138,6 +2603,7 @@ namespace HZPackets
 
         private void AppendPacketOnUI(SocketInfo si)
         {
+            TrackAutoPacket(si);
             this._allPackets.Add(si);
             if (MatchesQuickFilter(si))
             {

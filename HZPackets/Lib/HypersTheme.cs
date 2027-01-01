@@ -1233,8 +1233,8 @@ namespace HZPackets.Lib
         public int SelectedIndex { get; private set; } = 0;
         private int _hoverIndex = -1;
         private int _queueBadge = 0;
-        private readonly string[] _labels = { "Live Capture", "Filters & Rules", "Send Queue", "Activity Log" };
-        private readonly Rectangle[] _itemRects = new Rectangle[4];
+        private readonly string[] _labels = { "Live Capture", "Filters & Rules", "Send Queue", "Activity Log", "Auto Replay" };
+        private readonly Rectangle[] _itemRects = new Rectangle[5];
         private readonly ToolTip _tip = new ToolTip();
 
         public event EventHandler SelectedIndexChanged;
@@ -1253,7 +1253,7 @@ namespace HZPackets.Lib
             this.Cursor = Cursors.Hand;
             this.SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 5; i++)
             {
                 _itemRects[i] = new Rectangle(10, 74 + i * 54, 44, 44);
             }
@@ -1412,6 +1412,16 @@ namespace HZPackets.Lib
                             new PointF(cx - 7, cy + 4.5f)
                         });
                         g.DrawLine(p, cx + 1, cy + 4.5f, cx + 7.5f, cy + 4.5f);
+                        break;
+                    case 4: // Auto Replay bolt
+                        g.DrawPolygon(p, new[] {
+                            new PointF(cx + 1.5f, cy - 8f),
+                            new PointF(cx - 5f, cy + 1f),
+                            new PointF(cx - 0.5f, cy + 1f),
+                            new PointF(cx - 1.5f, cy + 8f),
+                            new PointF(cx + 5f, cy - 1f),
+                            new PointF(cx + 0.5f, cy - 1f)
+                        });
                         break;
                 }
             }
